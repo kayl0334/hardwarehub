@@ -49,7 +49,7 @@ async function syncMayaOrder(order) {
     PAYMENT_FAILED: "failed",
     PAYMENT_CANCELLED: "cancelled",
     PAYMENT_EXPIRED: "cancelled",
-  }[payment.paymentStatus];
+  }[payment.paymentStatus ?? payment.status];
   if (!result) return order;
 
   const { error } = await supabase.rpc("settle_maya_sandbox_order", {
