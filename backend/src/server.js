@@ -25,6 +25,7 @@ app.get("/health", (req, res) => {
   res.json({
     success: true,
     message: "HardwareHub API is running",
+    build: "cart-route-check-1",
   });
 });
 
