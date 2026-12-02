@@ -2,6 +2,8 @@ const express = require("express");
 const maya = require("../services/maya");
 const supabase = require("../config/supabase");
 
+const requireCustomer = require("../middleware/requireCustomer");
+
 const router = express.Router();
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -21,67 +23,6 @@ function fail(res, status, code, message) {
     success: false,
     error: { code, message },
   });
-}
-
-// CUSTOMER AUTHENTICATION
-async function requireCustomer(req, res, next) {
-  try {
-    const token = req.headers.authorization
-      ?.match(/^Bearer (.+)$/)?.[1];
-
-    if (!token) {
-      return fail(
-        res,
-        401,
-        "UNAUTHORIZED",
-        "Please log in first."
-      );
-    }
-
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser(token);
-
-    if (authError || !user) {
-      return fail(
-        res,
-        401,
-        "INVALID_TOKEN",
-        "Your session has expired."
-      );
-    }
-
-    const { data: profile, error } = await supabase
-      .from("profiles")
-      .select("role")
-      .eq("id", user.id)
-      .single();
-
-    if (error) throw error;
-
-    if (profile?.role !== "customer") {
-      return fail(
-        res,
-        403,
-        "FORBIDDEN",
-        "Only customers can place orders."
-      );
-    }
-
-    req.user = user;
-    next();
-
-  } catch (error) {
-    console.error("Authentication error:", error.message);
-
-    return fail(
-      res,
-      500,
-      "AUTH_ERROR",
-      "Unable to verify your account."
-    );
-  }
 }
 
 async function syncMayaOrder(order) {
@@ -106,10 +47,9 @@ async function syncMayaOrder(order) {
   const result = {
     PAYMENT_SUCCESS: "paid",
     PAYMENT_FAILED: "failed",
-    AUTH_FAILED: "failed",
     PAYMENT_CANCELLED: "cancelled",
     PAYMENT_EXPIRED: "cancelled",
-  }[payment.paymentStatus ?? payment.status];
+  }[payment.paymentStatus];
   if (!result) return order;
 
   const { error } = await supabase.rpc("settle_maya_sandbox_order", {
@@ -190,11 +130,17 @@ router.post("/", async (req, res) => {
 
     // SANDBOX CONFIGURATION CHECK
     if (payment_method === "maya") {
-      try {
-        maya.validateConfiguration();
-      } catch (error) {
-        console.error("Maya configuration:", error.message);
-        return fail(res, 503, "SANDBOX_UNAVAILABLE", error.message);
+      if (
+        process.env.MAYA_ENV !== "sandbox" ||
+        !process.env.MAYA_PUBLIC_KEY ||
+        !process.env.MAYA_SECRET_KEY
+      ) {
+        return fail(
+          res,
+          503,
+          "SANDBOX_UNAVAILABLE",
+          "Maya Sandbox is not configured."
+        );
       }
     }
 
@@ -289,10 +235,6 @@ router.post("/", async (req, res) => {
     );
 
     if (orderError) {
-      if (payment_method === "maya" && ["PGRST202", "42883", "42703", "42501"].includes(orderError.code)) {
-        console.error("Maya order database setup:", orderError.message);
-        return fail(res, 503, "MAYA_DATABASE_SETUP", "Maya order setup is missing. Run backend/supabase/maya-sandbox.sql in Supabase.");
-      }
       console.error(
         "Checkout failed:",
         orderError.message
@@ -349,10 +291,7 @@ router.post("/", async (req, res) => {
           }
         } catch (error) {
           console.error("Maya checkout creation:", error.message);
-          const message = [401, 403].includes(error.status)
-            ? "Maya rejected the checkout key. Check that MAYA_PUBLIC_KEY is from a Maya Checkout sandbox application."
-            : "Unable to open Maya Sandbox. Check the backend logs and retry checkout.";
-          return fail(res, 502, "MAYA_CHECKOUT_FAILED", message);
+          return fail(res, 502, "MAYA_CHECKOUT_FAILED", "Unable to open Maya Sandbox. Retry checkout.");
         }
       }
       return res.status(existing ? 200 : 201).json({
@@ -499,23 +438,4 @@ router.get("/:id", async (req, res) => {
   }
 });
 
-async function mayaWebhook(req, res) {
-  const paymentId = req.body?.id;
-  if (typeof paymentId !== "string" || !UUID_PATTERN.test(paymentId)) {
-    return fail(res, 400, "INVALID_PAYMENT_ID", "A valid Maya payment ID is required.");
-  }
-
-  try {
-    const { data: order, error } = await supabase.from("orders")
-      .select(ORDER_FIELDS).eq("payment_reference", paymentId)
-      .eq("payment_method", "maya").maybeSingle();
-    if (error) throw error;
-    if (order) await syncMayaOrder(order);
-    return res.sendStatus(200);
-  } catch (error) {
-    console.error("Maya webhook verification:", error.message);
-    return fail(res, 502, "MAYA_VERIFICATION_FAILED", "Unable to verify Maya payment.");
-  }
-}
-
-module.exports = { router, mayaWebhook };
+module.exports = router;

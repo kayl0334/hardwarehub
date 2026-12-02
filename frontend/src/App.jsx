@@ -20,6 +20,7 @@ import {
   CheckCircle2,
   ArrowRight,
 } from "lucide-react";
+import { useCustomerCart } from "./hooks/useCustomerCart";
 import { getProducts } from "./api/products";
 import { supabase } from "./lib/supabase";
 import MyOrders from "./pages/MyOrders";
@@ -33,7 +34,6 @@ const money = (amount) =>
   new Intl.NumberFormat("en-PH", { style: "currency", currency: "PHP" }).format(
     Number(amount) || 0,
   );
-const cartKey = (id) => `hardwarehub-cart-${id}`;
 
 function getMayaReturnOrderId() {
   const params = new URLSearchParams(window.location.search);
@@ -60,8 +60,8 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("All products");
   const [sort, setSort] = useState("featured");
-  const [cart, setCart] = useState({});
-  const [cartOwner, setCartOwner] = useState(null);
+  const { items: cart, ready: cartReady, error: cartError, save: saveCart } =
+    useCustomerCart(session, role === "customer" || (!online && role !== "admin"), online);
   const [selectedProductId, setSelectedProductId] = useState(
     () => window.location.pathname.match(/^\/products\/(\d+)\/?$/)?.[1] ?? null,
   );
@@ -92,6 +92,7 @@ export default function App() {
   }
 
   if (checkoutSubmitting) return;
+  if (!cartReady) throw new Error("Wait for your cart to sync before checking out.");
 
   if (!cartItems.length) {
     throw new Error("Your cart is empty.");
@@ -131,13 +132,8 @@ export default function App() {
 
     // MAYA SANDBOX
     if (paymentMethod === "maya") {
-      if (result.payment_status !== "pending") {
-        setCheckoutKey(crypto.randomUUID());
-        setPage("orders");
-        return result;
-      }
-
-      const checkoutUrl = result.redirectUrl;
+      const checkoutUrl =
+        result.checkout_url || result.redirectUrl;
 
       if (!checkoutUrl) {
         throw new Error(
@@ -153,7 +149,7 @@ export default function App() {
       ];
 
       if (
-        url.protocol !== "https:" || url.username || url.password || url.port ||
+        url.protocol !== "https:" ||
         !allowedHosts.includes(url.hostname)
       ) {
         throw new Error(
@@ -167,7 +163,17 @@ export default function App() {
 
     // CASH ON DELIVERY
     setOrderSuccess(result);
-    setCart({});
+    const remaining = { ...cart };
+    for (const item of items) {
+      const units = remaining[item.product_id] - item.quantity;
+      if (units > 0) remaining[item.product_id] = units;
+      else delete remaining[item.product_id];
+    }
+    try {
+      await saveCart(remaining);
+    } catch {
+      setToast("Your order was placed. Review your saved cart before ordering again.");
+    }
     setCheckoutKey(crypto.randomUUID());
     setPage("order-success");
 
@@ -249,32 +255,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const id = session?.user?.id ?? null;
-    if (!id) {
-      setCart({});
-      setCartOwner(null);
-      return;
-    }
-    try {
-      const stored = JSON.parse(localStorage.getItem(cartKey(id)) || "{}");
-      setCart(
-        stored && typeof stored === "object" && !Array.isArray(stored)
-          ? stored
-          : {},
-      );
-    } catch {
-      setCart({});
-    }
-    setCartOwner(id);
-  }, [session?.user?.id]);
-
-  useEffect(() => {
-    if (cartOwner && cartOwner === session?.user?.id) {
-      localStorage.setItem(cartKey(cartOwner), JSON.stringify(cart));
-    }
-  }, [cart, cartOwner, session?.user?.id]);
-
-  useEffect(() => {
     const controller = new AbortController();
     async function load() {
       try {
@@ -337,21 +317,30 @@ export default function App() {
     0,
   );
 
-  function changeQty(product, delta) {
-    const stock = Math.max(0, Number(product.stock));
+  async function updateQuantity(product, quantity) {
+    const updated = { ...cart };
+    if (quantity === 0) delete updated[product.id];
+    else updated[product.id] = quantity;
+    try {
+      await saveCart(updated);
+      return true;
+    } catch (error) {
+      setToast(error.message);
+      return false;
+    }
+  }
+
+  async function changeQty(product, delta) {
+    const stock = Math.min(100, Math.max(0, Number(product.stock)));
     const existing = Number(cart[product.id] || 0);
     const next = Math.min(stock, Math.max(0, existing + delta));
     if (delta > 0 && next === existing) {
       setToast("Maximum available stock reached");
       return;
     }
-    setCart((current) => {
-      const updated = { ...current };
-      if (next === 0) delete updated[product.id];
-      else updated[product.id] = next;
-      return updated;
-    });
-    if (delta > 0) setToast(`${product.name} added to cart`);
+    if (await updateQuantity(product, next) && delta > 0) {
+      setToast(`${product.name} added to cart`);
+    }
   }
 
   async function logout() {
@@ -462,6 +451,7 @@ export default function App() {
   return (
     <div className="app">
       {!online && <p className="offline-banner" role="status">Offline mode — cached products and cart only.</p>}
+      {online && cartError && <p className="offline-banner" role="alert">{cartError}</p>}
       <header className="header">
         <button
           className="brand-button"
@@ -651,7 +641,7 @@ export default function App() {
                     </span>
                     <button
                       className="add-button"
-                      disabled={Number(p.stock) <= 0}
+                      disabled={!cartReady || Number(p.stock) <= 0}
                       onClick={() => changeQty(p, 1)}
                     >
                       <Plus size={16} />
@@ -705,6 +695,7 @@ export default function App() {
                       <div className="qty-control">
                         <button
                           aria-label={`Remove one ${p.name}`}
+                          disabled={!cartReady}
                           onClick={() => changeQty(p, -1)}
                         >
                           <Minus size={15} />
@@ -714,7 +705,7 @@ export default function App() {
                         </span>
                         <button
                           aria-label={`Add one ${p.name}`}
-                          disabled={Number(cart[p.id]) >= Number(p.stock)}
+                          disabled={!cartReady || Number(cart[p.id]) >= Math.min(100, Number(p.stock))}
                           onClick={() => changeQty(p, 1)}
                         >
                           <Plus size={15} />
@@ -724,13 +715,8 @@ export default function App() {
                     <button
                       className="remove-item"
                       aria-label={`Remove ${p.name}`}
-                      onClick={() =>
-                        setCart((current) => {
-                          const updated = { ...current };
-                          delete updated[p.id];
-                          return updated;
-                        })
-                      }
+                      disabled={!cartReady}
+                      onClick={() => updateQuantity(p, 0)}
                     >
                       <Trash2 size={18} />
                     </button>
@@ -751,7 +737,7 @@ export default function App() {
                 <button
                   className="primary-btn"
                   type="button"
-                  disabled={!online}
+                  disabled={!cartReady}
                   title={!online ? "Checkout requires an internet connection" : undefined}
                   onClick={() => setPage("checkout")}
                 >
@@ -777,7 +763,7 @@ export default function App() {
               ),
             }))}
             onPlaceOrder={handlePlaceOrder}
-            submitting={checkoutSubmitting || !online}
+            submitting={checkoutSubmitting || !cartReady}
           />
         </main>
       )}
@@ -918,7 +904,7 @@ export default function App() {
               </p>
               <button
                 className="primary-btn"
-                disabled={Number(selected.stock) <= 0}
+                disabled={!cartReady || Number(selected.stock) <= 0}
                 onClick={() => changeQty(selected, 1)}
               >
                 <Plus size={17} /> Add to cart

@@ -4,7 +4,8 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 
-const { router: ordersRoutes, mayaWebhook } = require("./routes/orders");
+const cartRoutes = require("./routes/cart");
+const ordersRoutes = require("./routes/orders");
 const adminOrdersRoutes = require("./routes/adminOrders");
 const productsRoutes = require("./routes/products");
 const adminProductsRoutes = require("./routes/adminProducts");
@@ -35,7 +36,7 @@ app.use("/api/v1/admin/products", adminProductsRoutes);
 
 // CUSTOMER ORDERS
 app.use("/api/v1/orders", ordersRoutes);
-app.post("/api/v1/webhooks/maya", mayaWebhook);
+app.use("/api/v1/cart", cartRoutes);
 
 // ADMIN ORDERS
 app.use("/api/v1/admin/orders", adminOrdersRoutes);
